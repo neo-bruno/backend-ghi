@@ -11,6 +11,8 @@ router.use(autenticar);
 
 router.get("/", autorizar("HABITACION_CONSULTAR"), controller.listarHabitaciones,);
 
+router.get("/reservas", autorizar("HABITACION_CONSULTAR"), controller.listarHabitacionesConReservas,);
+
 router.post("/", autorizar("HABITACION_CREAR"), controller.crearHabitacion);
 
 router.put("/:habitacionId", autorizar("HABITACION_EDITAR"), controller.editarHabitacion);

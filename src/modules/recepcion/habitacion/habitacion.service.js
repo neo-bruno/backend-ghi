@@ -483,6 +483,19 @@ const eliminarImagenHabitacion = async (habitacionId, imagenHabitacionId) => {
 	return imagenEliminada;
 };
 
+// ==========================================
+// LISTAR HABITACIONES CON RESERVAS
+// ==========================================
+const listarHabitacionesConReservas = async () => {
+	const client = await pool.connect();
+
+	try {
+		return await repository.listarHabitacionesConReservas(client);
+	} finally {
+		client.release();
+	}
+};
+
 module.exports = {
 	listarHabitaciones,
 	crearHabitacion,
@@ -494,4 +507,6 @@ module.exports = {
 	listarImagenesHabitacion,
 	subirImagenesHabitacion,
 	eliminarImagenHabitacion,
+
+	listarHabitacionesConReservas,
 };

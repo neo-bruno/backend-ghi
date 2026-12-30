@@ -133,6 +133,23 @@ const eliminarImagenHabitacion = async (req, res, next) => {
 	}
 };
 
+// ==========================================
+// LISTAR HABITACIONES CON RESERVAS
+// ==========================================
+const listarHabitacionesConReservas = async (req, res, next) => {
+	try {
+		const data = await service.listarHabitacionesConReservas();
+
+		res.status(200).json({
+			success: true,
+			message: "Habitaciones con reservas consultadas correctamente.",
+			data,
+		});
+	} catch (error) {
+		next(error);
+	}
+};
+
 module.exports = {
 	listarHabitaciones,
 	crearHabitacion,
@@ -144,4 +161,6 @@ module.exports = {
 	listarImagenesHabitacion,
 	subirImagenesHabitacion,
 	eliminarImagenHabitacion,
+
+	listarHabitacionesConReservas,
 };

@@ -19,7 +19,9 @@ const listarHabitaciones = async (client) => {
             ON c.categoria_id = h.categoria_id
         INNER JOIN recepcion.nivel n
             ON n.nivel_id = h.nivel_id
-        ORDER BY h.habitacion_id;
+        ORDER BY
+            h.posicion ASC,
+            h.numero ASC;
     `;
 
 	const resultado = await client.query(query);
@@ -257,6 +259,156 @@ const eliminarImagenHabitacion = async (
 	return resultado.rows[0] || null;
 };
 
+// ==========================================
+// HABITACIONES CON RESERVAS
+// ==========================================
+const listarHabitacionesConReservas = async (client) => {
+	const query = `
+        SELECT
+            h.habitacion_id,
+            h.categoria_id,
+            c.nombre AS categoria,
+            c.precio_antes,
+            c.precio_ahora AS precio_noche,
+            h.nivel_id,
+            n.nombre AS nivel,
+            h.numero,
+            h.nombre,
+            h.posicion,
+            h.detalle,
+            h.descripcion,
+            h.estado,
+            h.activo,
+
+            -- CAPACIDAD DE LA HABITACION
+            COALESCE(cap.capacidad, 0) AS capacidad,
+            COALESCE(cap.detalle_capacidad, '[]'::JSONB)
+                AS detalle_capacidad,
+
+            -- COMPOSICION DE CAMAS
+            COALESCE(cam.cantidad_camas, 0) AS cantidad_camas,
+            COALESCE(cam.camas, '[]'::JSONB) AS camas,
+
+            -- RESERVAS FUTURAS
+            COALESCE(res.reservas, '[]'::JSONB) AS reservas
+
+        FROM recepcion.habitacion h
+
+        INNER JOIN recepcion.categoria c
+            ON c.categoria_id = h.categoria_id
+
+        INNER JOIN recepcion.nivel n
+            ON n.nivel_id = h.nivel_id
+
+        -- CAPACIDAD
+        LEFT JOIN LATERAL (
+            SELECT
+                COALESCE(SUM(capacidades.cantidad), 0)::INTEGER AS capacidad,
+
+                JSONB_AGG(
+                    JSONB_BUILD_OBJECT(
+                        'capacidad_id', capacidades.capacidad_id,
+                        'tipo', capacidades.tipo,
+                        'detalle', capacidades.detalle,
+                        'cantidad', capacidades.cantidad
+                    )
+                    ORDER BY capacidades.tipo
+                ) AS detalle_capacidad
+
+            FROM (
+                SELECT
+                    ca.capacidad_id,
+                    ca.tipo,
+                    ca.detalle,
+                    SUM(cg.cantidad)::INTEGER AS cantidad
+
+                FROM recepcion.habitacion_grupo hg
+
+                INNER JOIN recepcion.capacidad_grupo cg
+                    ON cg.grupo_id = hg.grupo_id
+
+                INNER JOIN recepcion.capacidad ca
+                    ON ca.capacidad_id = cg.capacidad_id
+
+                WHERE hg.habitacion_id = h.habitacion_id
+
+                GROUP BY
+                    ca.capacidad_id,
+                    ca.tipo,
+                    ca.detalle
+            ) capacidades
+        ) cap ON TRUE
+
+        -- CAMAS
+        LEFT JOIN LATERAL (
+            SELECT
+                COUNT(*)::INTEGER AS cantidad_camas,
+
+                JSONB_AGG(
+                    JSONB_BUILD_OBJECT(
+                        'habitacion_cama_id', hc.habitacion_cama_id,
+                        'cama_id', ca.cama_id,
+                        'nombre', ca.nombre,
+                        'detalle', ca.detalle,
+                        'cantidad', hc.cantidad,
+                        'referencia', hc.referencia
+                    )
+                    ORDER BY ca.nombre
+                ) AS camas
+
+            FROM recepcion.habitacion_cama hc
+
+            INNER JOIN recepcion.cama ca
+                ON ca.cama_id = hc.cama_id
+
+            WHERE hc.habitacion_id = h.habitacion_id
+              AND hc.cantidad > 0
+        ) cam ON TRUE
+
+        -- RESERVAS FUTURAS DE LA HABITACION
+        LEFT JOIN LATERAL (
+            SELECT
+                JSONB_AGG(
+                    JSONB_BUILD_OBJECT(
+                        'reserva_id', r.reserva_id,
+                        'codigo_reserva', r.codigo_reserva,
+                        'estado', r.estado,
+                        'condicion', r.condicion,
+                        'fecha_inicial', hos.fecha_inicial,
+                        'hora_inicial', hos.hora_inicial,
+                        'fecha_final', hos.fecha_final,
+                        'hora_final', hos.hora_final,
+                        'noches', hos.noches,
+                        'precio_noche', hos.precio_noche
+                    )
+                    ORDER BY
+                        hos.fecha_inicial ASC,
+                        hos.hora_inicial ASC
+                ) AS reservas
+
+            FROM recepcion.reserva r
+
+            INNER JOIN recepcion.hospedaje hos
+                ON hos.hospedaje_id = r.hospedaje_id
+
+            WHERE r.habitacion_id = h.habitacion_id
+              AND r.estado IN ('PENDIENTE', 'CONFIRMADA')
+              AND r.condicion = 'HABILITADO'
+              AND (hos.fecha_final + hos.hora_final) > NOW()
+        ) res ON TRUE
+
+        WHERE h.activo = 'ACTIVO'
+
+        ORDER BY
+            h.posicion ASC NULLS LAST,
+            h.numero ASC;
+    `;
+
+	const resultado = await client.query(query);
+
+	return resultado.rows;
+};
+
 module.exports = {
 	listarHabitaciones,
 	buscarHabitacionPorId,
@@ -273,4 +425,6 @@ module.exports = {
 	registrarImagenHabitacion,
 	buscarImagenHabitacionPorId,
 	eliminarImagenHabitacion,
+
+	listarHabitacionesConReservas,
 };
