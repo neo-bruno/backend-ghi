@@ -510,6 +510,7 @@ const listarReservas = async (client, filtros = {}) => {
 };
 
 // OBTENER RESERVA POR ID
+
 const obtenerReservaPorId = async (client, reservaId) => {
 	const query = `
 		SELECT
@@ -531,6 +532,17 @@ const obtenerReservaPorId = async (client, reservaId) => {
 
 			c.nombre AS categoria,
 			n.nombre AS nivel,
+
+			-- CAPACIDAD Y CAMAS DE LA HABITACIÓN
+			COALESCE(
+				capacidad_habitacion.total_personas,
+				0
+			) AS capacidad_personas,
+
+			COALESCE(
+				camas_habitacion.composicion,
+				'Sin camas registradas'
+			) AS composicion_camas,
 
 			grupo.codigo_grupo,
 			grupo.nombre_grupo,
@@ -583,6 +595,52 @@ const obtenerReservaPorId = async (client, reservaId) => {
 			ON grupo.grupo_reserva_id = r.grupo_reserva_id
 
 		-- =====================================================
+		-- CAPACIDAD CONFIGURADA DE LA HABITACIÓN
+		-- Se selecciona un único grupo prioritario.
+		-- Si no hay prioridad, se toma el de mayor capacidad.
+		-- NO se suman los grupos asociados.
+		-- =====================================================
+		LEFT JOIN LATERAL (
+			SELECT
+				g.cantidad_total AS total_personas
+
+			FROM recepcion.habitacion_grupo hg
+
+			INNER JOIN recepcion.grupo g
+				ON g.grupo_id = hg.grupo_id
+
+			WHERE hg.habitacion_id = h.habitacion_id
+
+			ORDER BY
+				hg.prioridad DESC,
+				g.cantidad_total DESC
+
+			LIMIT 1
+
+		) capacidad_habitacion ON TRUE
+
+		-- =====================================================
+		-- COMPOSICIÓN DE CAMAS DE LA HABITACIÓN
+		-- =====================================================
+		LEFT JOIN LATERAL (
+			SELECT
+				STRING_AGG(
+					CONCAT(hc.cantidad, ' x ', cama.nombre),
+					', '
+					ORDER BY cama.nombre
+				) AS composicion
+
+			FROM recepcion.habitacion_cama hc
+
+			INNER JOIN recepcion.cama cama
+				ON cama.cama_id = hc.cama_id
+
+			WHERE hc.habitacion_id = h.habitacion_id
+			  AND cama.estado = 'ACTIVO'
+
+		) camas_habitacion ON TRUE
+
+		-- =====================================================
 		-- PERSONAS DE LA RESERVA
 		-- =====================================================
 		LEFT JOIN LATERAL (
@@ -610,6 +668,7 @@ const obtenerReservaPorId = async (client, reservaId) => {
 				ON p.persona_id = pr.persona_id
 
 			WHERE pr.reserva_id = r.reserva_id
+
 		) personas ON TRUE
 
 		-- =====================================================
@@ -630,6 +689,7 @@ const obtenerReservaPorId = async (client, reservaId) => {
 
 					WHERE d.reserva_id = r.reserva_id
 					  AND d.estado = 'REALIZADA'
+
 				), 0) AS total_devoluciones
 
 			FROM recepcion.anticipo a
@@ -684,6 +744,7 @@ const obtenerReservaPorId = async (client, reservaId) => {
 
 				FROM recepcion.detalle_pago dp
 				WHERE dp.pago_id = p.pago_id
+
 			) detalles ON TRUE
 
 			WHERE p.reserva_id = r.reserva_id
@@ -805,14 +866,14 @@ const obtenerReservaPorId = async (client, reservaId) => {
 					'registrado_por_usuario_id',
 					mc.registrado_por_usuario_id
 				)
-				ORDER BY mc.fecha_movimiento DESC,
-				         mc.movimiento_cuenta_id DESC
+				ORDER BY
+					mc.fecha_movimiento DESC,
+					mc.movimiento_cuenta_id DESC
 			) AS lista
 
 			FROM recepcion.movimiento_cuenta mc
 
 			WHERE
-				-- Movimientos de pagos de esta reserva
 				(
 					mc.pago_id IS NOT NULL
 					AND EXISTS (
@@ -825,7 +886,6 @@ const obtenerReservaPorId = async (client, reservaId) => {
 
 				OR
 
-				-- Movimientos de anticipos de esta reserva
 				(
 					mc.anticipo_id IS NOT NULL
 					AND EXISTS (
@@ -838,7 +898,6 @@ const obtenerReservaPorId = async (client, reservaId) => {
 
 				OR
 
-				-- Movimientos de devoluciones de esta reserva
 				(
 					mc.devolucion_id IS NOT NULL
 					AND EXISTS (
@@ -859,10 +918,713 @@ const obtenerReservaPorId = async (client, reservaId) => {
 	return resultado.rows[0] || null;
 };
 
+// MODIFICAR PERÍODO DE HOSPEDAJE DE UNA RESERVA
+const modificarPeriodoReserva = async (client, reservaId, periodo) => {
+	// 1. Obtener y bloquear la reserva y su hospedaje.
+	const reserva = await client.query(
+		`
+		SELECT
+			r.reserva_id,
+			r.habitacion_id,
+			r.estado AS estado_reserva,
+			r.condicion,
+			he.hospedaje_id,
+			he.estado AS estado_hospedaje,
+			he.precio_noche
+		FROM recepcion.reserva r
+		INNER JOIN recepcion.hospedaje he
+			ON he.hospedaje_id = r.hospedaje_id
+		WHERE r.reserva_id = $1
+		FOR UPDATE OF r, he;
+		`,
+		[reservaId],
+	);
+
+	if (reserva.rowCount === 0) {
+		const error = new Error("La reserva solicitada no existe.");
+		error.status = 404;
+		throw error;
+	}
+
+	const actual = reserva.rows[0];
+
+	// 2. Validar el estado de la reserva y del hospedaje.
+	if (!["PENDIENTE", "CONFIRMADA"].includes(actual.estado_reserva)) {
+		const error = new Error(
+			"No se puede modificar el período de una reserva que ya fue atendida, cancelada o marcada como no presentada.",
+		);
+		error.status = 409;
+		throw error;
+	}
+
+	if (
+		actual.condicion !== "HABILITADO" ||
+		actual.estado_hospedaje !== "INICIADO"
+	) {
+		const error = new Error(
+			"El hospedaje no está habilitado para modificar su período.",
+		);
+		error.status = 409;
+		throw error;
+	}
+
+	// 3. Bloquear la habitación para evitar modificaciones concurrentes.
+	await client.query(
+		`
+		SELECT habitacion_id
+		FROM recepcion.habitacion
+		WHERE habitacion_id = $1
+		FOR UPDATE;
+		`,
+		[actual.habitacion_id],
+	);
+
+	// 4. Comprobar conflictos, excluyendo el hospedaje actual.
+	const conflicto = await client.query(
+		`
+		SELECT hospedaje_id
+		FROM recepcion.hospedaje
+		WHERE habitacion_id = $1
+		  AND hospedaje_id <> $2
+		  AND estado IN ('INICIADO', 'BLOQUEADO')
+		  AND (fecha_inicial + hora_inicial)
+				< ($4::date + $5::time)
+		  AND (fecha_final + hora_final)
+				> ($3::date + $6::time)
+		LIMIT 1;
+		`,
+		[
+			actual.habitacion_id,
+			actual.hospedaje_id,
+			periodo.fecha_inicial,
+			periodo.fecha_final,
+			periodo.hora_final,
+			periodo.hora_inicial,
+		],
+	);
+
+	if (conflicto.rowCount > 0) {
+		const error = new Error(
+			"La habitación no está disponible para el nuevo período seleccionado.",
+		);
+		error.status = 409;
+		throw error;
+	}
+
+	// 5. Actualizar el hospedaje conservando su tarifa original.
+	const actualizado = await client.query(
+		`
+		UPDATE recepcion.hospedaje
+		SET
+			fecha_inicial = $2,
+			hora_inicial = $3,
+			fecha_final = $4,
+			hora_final = $5,
+			noches = ($4::date - $2::date),
+			updated_at = NOW()
+		WHERE hospedaje_id = $1
+		RETURNING
+			hospedaje_id,
+			habitacion_id,
+			fecha_inicial,
+			hora_inicial,
+			fecha_final,
+			hora_final,
+			noches,
+			precio_noche,
+			(noches * precio_noche) AS importe_hospedaje,
+			estado;
+		`,
+		[
+			actual.hospedaje_id,
+			periodo.fecha_inicial,
+			periodo.hora_inicial,
+			periodo.fecha_final,
+			periodo.hora_final,
+		],
+	);
+
+	return {
+		reserva_id: actual.reserva_id,
+		...actualizado.rows[0],
+	};
+};
+
+// CONSULTAR HABITACIONES DISPONIBLES PARA CAMBIAR UNA RESERVA
+const consultarHabitacionesDisponibles = async (client, reservaId) => {
+	const consultaReserva = await client.query(
+		`
+		SELECT
+			r.reserva_id,
+			r.habitacion_id,
+			r.estado AS estado_reserva,
+			r.condicion,
+			he.hospedaje_id,
+			he.fecha_inicial,
+			he.hora_inicial,
+			he.fecha_final,
+			he.hora_final,
+			he.noches,
+			he.estado AS estado_hospedaje,
+			he.precio_noche
+		FROM recepcion.reserva r
+		INNER JOIN recepcion.hospedaje he
+			ON he.hospedaje_id = r.hospedaje_id
+		WHERE r.reserva_id = $1;
+		`,
+		[reservaId],
+	);
+
+	if (consultaReserva.rowCount === 0) {
+		return null;
+	}
+
+	const actual = consultaReserva.rows[0];
+
+	if (!["PENDIENTE", "CONFIRMADA"].includes(actual.estado_reserva)) {
+		const error = new Error(
+			"No se puede cambiar la habitación de una reserva que ya fue atendida, cancelada o marcada como no presentada.",
+		);
+		error.status = 409;
+		throw error;
+	}
+
+	if (
+		actual.condicion !== "HABILITADO" ||
+		actual.estado_hospedaje !== "INICIADO"
+	) {
+		const error = new Error(
+			"El hospedaje no está habilitado para cambiar de habitación.",
+		);
+		error.status = 409;
+		throw error;
+	}
+
+	// =====================================================
+	// HABITACIONES DISPONIBLES Y TARIFA SUGERIDA
+	// =====================================================
+	const consultaHabitaciones = await client.query(
+		`
+		SELECT
+			h.habitacion_id,
+			h.posicion,
+			h.numero,
+			h.nombre,
+			h.detalle,
+			h.descripcion,
+			h.estado,
+
+			c.categoria_id,
+			c.nombre AS categoria,
+			c.precio_ahora AS precio_sugerido,
+
+			n.nivel_id,
+			n.nombre AS nivel,
+
+			-- CAPACIDAD REAL DE LA HABITACIÓN
+			-- Se toma solamente el grupo prioritario.
+			-- Los grupos alternativos no se suman.
+			COALESCE(
+				cap.capacidad_personas,
+				0
+			) AS capacidad,
+
+			-- COMPOSICIÓN DE CAMAS
+			COALESCE(
+				camas.detalle_camas,
+				'Sin camas registradas'
+			) AS camas
+
+		FROM recepcion.habitacion h
+
+		INNER JOIN recepcion.categoria c
+			ON c.categoria_id = h.categoria_id
+
+		INNER JOIN recepcion.nivel n
+			ON n.nivel_id = h.nivel_id
+
+		-- =================================================
+		-- CAPACIDAD DE LA HABITACIÓN
+		-- =================================================
+		LEFT JOIN LATERAL (
+			SELECT
+				g.cantidad_total AS capacidad_personas
+
+			FROM recepcion.habitacion_grupo hg
+
+			INNER JOIN recepcion.grupo g
+				ON g.grupo_id = hg.grupo_id
+
+			WHERE hg.habitacion_id = h.habitacion_id
+
+			ORDER BY
+				hg.prioridad DESC,
+				g.cantidad_total DESC
+
+			LIMIT 1
+
+		) cap ON TRUE
+
+		-- =================================================
+		-- COMPOSICIÓN DE CAMAS
+		-- =================================================
+		LEFT JOIN LATERAL (
+			SELECT
+				STRING_AGG(
+					CONCAT(hc.cantidad, ' x ', cama.nombre),
+					', '
+					ORDER BY cama.nombre
+				) AS detalle_camas
+
+			FROM recepcion.habitacion_cama hc
+
+			INNER JOIN recepcion.cama cama
+				ON cama.cama_id = hc.cama_id
+
+			WHERE hc.habitacion_id = h.habitacion_id
+			  AND cama.estado = 'ACTIVO'
+
+		) camas ON TRUE
+
+		WHERE h.activo = 'ACTIVO'
+
+			AND h.habitacion_id <> $6
+
+			-- VALIDAR DISPONIBILIDAD EN EL PERÍODO
+			AND NOT EXISTS (
+				SELECT 1
+
+				FROM recepcion.hospedaje he
+
+				WHERE he.habitacion_id = h.habitacion_id
+
+					AND he.hospedaje_id <> $1
+
+					AND he.estado IN ('INICIADO', 'BLOQUEADO')
+
+					AND (he.fecha_inicial + he.hora_inicial)
+						< ($3::date + $4::time)
+
+					AND (he.fecha_final + he.hora_final)
+						> ($2::date + $5::time)
+			)
+
+		ORDER BY
+			h.posicion NULLS LAST,
+			h.numero;
+		`,
+		[
+			actual.hospedaje_id,
+			actual.fecha_inicial,
+			actual.fecha_final,
+			actual.hora_final,
+			actual.hora_inicial,
+			actual.habitacion_id,
+		],
+	);
+
+	// =====================================================
+	// RESUMEN FINANCIERO
+	// ANTICIPOS MENOS DEVOLUCIONES REALIZADAS
+	// =====================================================
+	const consultaFinanciera = await client.query(
+		`
+		SELECT
+			COALESCE(fin.total_anticipos, 0)
+				AS total_anticipos,
+
+			COALESCE(fin.total_devoluciones, 0)
+				AS total_devoluciones,
+
+			(
+				COALESCE(fin.total_anticipos, 0)
+				- COALESCE(fin.total_devoluciones, 0)
+			) AS anticipo_neto,
+
+			(
+				($2::NUMERIC * $3::NUMERIC)
+				-
+				(
+					COALESCE(fin.total_anticipos, 0)
+					- COALESCE(fin.total_devoluciones, 0)
+				)
+			) AS saldo_reserva
+
+		FROM recepcion.reserva r
+
+		LEFT JOIN LATERAL (
+			SELECT
+				COALESCE(
+					SUM(a.importe_original),
+					0
+				) AS total_anticipos,
+
+				COALESCE((
+					SELECT SUM(dd.importe_devuelto)
+
+					FROM recepcion.detalle_devolucion dd
+
+					INNER JOIN recepcion.devolucion d
+						ON d.devolucion_id = dd.devolucion_id
+
+					WHERE d.reserva_id = r.reserva_id
+					  AND d.estado = 'REALIZADA'
+
+				), 0) AS total_devoluciones
+
+			FROM recepcion.anticipo a
+
+			INNER JOIN recepcion.pago p
+				ON p.pago_id = a.pago_id
+
+			WHERE a.reserva_id = r.reserva_id
+			  AND a.estado <> 'ANULADO'
+			  AND p.estado = 'REGISTRADO'
+
+		) fin ON TRUE
+
+		WHERE r.reserva_id = $1;
+		`,
+		[reservaId, actual.noches, actual.precio_noche],
+	);
+
+	const financiero = consultaFinanciera.rows[0];
+
+	// =====================================================
+	// RESPUESTA
+	// =====================================================
+	return {
+		reserva_id: actual.reserva_id,
+		hospedaje_id: actual.hospedaje_id,
+		habitacion_actual_id: actual.habitacion_id,
+
+		fecha_inicial: actual.fecha_inicial,
+		hora_inicial: actual.hora_inicial,
+		fecha_final: actual.fecha_final,
+		hora_final: actual.hora_final,
+		noches: Number(actual.noches),
+
+		precio_noche_actual: Number(actual.precio_noche),
+		importe_actual: Number(actual.noches) * Number(actual.precio_noche),
+
+		total_anticipos: Number(financiero.total_anticipos),
+		total_devoluciones: Number(financiero.total_devoluciones),
+		anticipo_neto: Number(financiero.anticipo_neto),
+		saldo_reserva: Number(financiero.saldo_reserva),
+
+		habitaciones: consultaHabitaciones.rows,
+	};
+};
+
+// CAMBIAR HABITACIÓN Y ACTUALIZAR TARIFA
+const cambiarHabitacion = async (
+	client,
+	reservaId,
+	habitacionId,
+	precioNoche,
+) => {
+	// 1. Bloquear reserva y hospedaje.
+	const reserva = await client.query(
+		`
+		SELECT
+			r.reserva_id,
+			r.habitacion_id,
+			r.estado AS estado_reserva,
+			r.condicion,
+			he.hospedaje_id,
+			he.fecha_inicial,
+			he.hora_inicial,
+			he.fecha_final,
+			he.hora_final,
+			he.noches,
+			he.estado AS estado_hospedaje,
+			he.precio_noche
+		FROM recepcion.reserva r
+		INNER JOIN recepcion.hospedaje he
+			ON he.hospedaje_id = r.hospedaje_id
+		WHERE r.reserva_id = $1
+		FOR UPDATE OF r, he;
+		`,
+		[reservaId],
+	);
+
+	if (reserva.rowCount === 0) {
+		const error = new Error("La reserva solicitada no existe.");
+		error.status = 404;
+		throw error;
+	}
+
+	const actual = reserva.rows[0];
+
+	if (!["PENDIENTE", "CONFIRMADA"].includes(actual.estado_reserva)) {
+		const error = new Error(
+			"No se puede cambiar la habitación de una reserva que ya fue atendida, cancelada o marcada como no presentada.",
+		);
+		error.status = 409;
+		throw error;
+	}
+
+	if (
+		actual.condicion !== "HABILITADO" ||
+		actual.estado_hospedaje !== "INICIADO"
+	) {
+		const error = new Error(
+			"El hospedaje no está habilitado para cambiar de habitación.",
+		);
+		error.status = 409;
+		throw error;
+	}
+
+	if (Number(actual.habitacion_id) === Number(habitacionId)) {
+		const error = new Error(
+			"La habitación seleccionada es la habitación actual.",
+		);
+		error.status = 400;
+		throw error;
+	}
+
+	// 2. Bloquear habitación destino y obtener su tarifa sugerida.
+	const habitacion = await client.query(
+		`
+		SELECT
+			h.habitacion_id,
+			h.activo,
+			c.precio_ahora AS precio_sugerido
+		FROM recepcion.habitacion h
+		INNER JOIN recepcion.categoria c
+			ON c.categoria_id = h.categoria_id
+		WHERE h.habitacion_id = $1
+		FOR UPDATE OF h;
+		`,
+		[habitacionId],
+	);
+
+	if (habitacion.rowCount === 0 || habitacion.rows[0].activo !== "ACTIVO") {
+		const error = new Error(
+			"La habitación seleccionada no existe o está inactiva.",
+		);
+		error.status = 404;
+		throw error;
+	}
+
+	// 3. Verificar disponibilidad real por fecha y hora.
+	const conflicto = await client.query(
+		`
+		SELECT hospedaje_id
+		FROM recepcion.hospedaje
+		WHERE habitacion_id = $1
+		  AND hospedaje_id <> $2
+		  AND estado IN ('INICIADO', 'BLOQUEADO')
+		  AND (fecha_inicial + hora_inicial)
+				< ($4::date + $5::time)
+		  AND (fecha_final + hora_final)
+				> ($3::date + $6::time)
+		LIMIT 1;
+		`,
+		[
+			habitacionId,
+			actual.hospedaje_id,
+			actual.fecha_inicial,
+			actual.fecha_final,
+			actual.hora_final,
+			actual.hora_inicial,
+		],
+	);
+
+	if (conflicto.rowCount > 0) {
+		const error = new Error(
+			"La habitación seleccionada ya no está disponible para el período de esta reserva.",
+		);
+		error.status = 409;
+		throw error;
+	}
+
+	// 4. Actualizar habitación y tarifa del hospedaje.
+	const hospedajeActualizado = await client.query(
+		`
+		UPDATE recepcion.hospedaje
+		SET
+				habitacion_id = $2,
+				precio_noche = $3
+		WHERE hospedaje_id = $1
+		RETURNING
+				hospedaje_id,
+				habitacion_id,
+				fecha_inicial,
+				hora_inicial,
+				fecha_final,
+				hora_final,
+				noches,
+				precio_noche,
+				(noches * precio_noche) AS importe_hospedaje,
+				estado;
+		`,
+		[actual.hospedaje_id, habitacionId, precioNoche],
+	);
+
+	// 5. Actualizar habitación de la reserva.
+	await client.query(
+		`
+		UPDATE recepcion.reserva
+		SET habitacion_id = $2
+		WHERE reserva_id = $1;
+		`,
+		[reservaId, habitacionId],
+	);
+
+	return {
+		reserva_id: actual.reserva_id,
+		habitacion_anterior_id: actual.habitacion_id,
+		habitacion_nueva_id: habitacionId,
+		precio_anterior: Number(actual.precio_noche),
+		precio_nuevo: Number(precioNoche),
+		...hospedajeActualizado.rows[0],
+	};
+};
+
+// CAMBIAR ESTADO DE UNA RESERVA
+const cambiarEstadoReserva = async (client, reservaId, datos) => {
+	const { estado, usuario_id, observaciones } = datos;
+
+	// 1. Consultar y bloquear la reserva y su hospedaje.
+	const consulta = await client.query(
+		`
+		SELECT
+			r.reserva_id,
+			r.codigo_reserva,
+			r.estado AS estado_reserva,
+			r.condicion,
+			r.hospedaje_id,
+			he.estado AS estado_hospedaje
+		FROM recepcion.reserva r
+		INNER JOIN recepcion.hospedaje he
+			ON he.hospedaje_id = r.hospedaje_id
+		WHERE r.reserva_id = $1
+		FOR UPDATE OF r, he;
+		`,
+		[reservaId],
+	);
+
+	if (consulta.rowCount === 0) {
+		return null;
+	}
+
+	const actual = consulta.rows[0];
+
+	// 2. Verificar que la reserva esté habilitada.
+	if (actual.condicion !== "HABILITADO") {
+		const error = new Error(
+			"No se puede cambiar el estado de una reserva que está deshabilitada.",
+		);
+		error.status = 409;
+		throw error;
+	}
+
+	// 3. Definir transiciones permitidas.
+	const transiciones = {
+		PENDIENTE: ["CONFIRMADA", "LLEGO", "NO_LLEGO", "CANCELADA"],
+		CONFIRMADA: ["LLEGO", "NO_LLEGO", "CANCELADA"],
+		LLEGO: [],
+		NO_LLEGO: [],
+		CANCELADA: [],
+	};
+
+	const estadosSiguientes = transiciones[actual.estado_reserva];
+
+	if (!estadosSiguientes) {
+		const error = new Error(
+			`El estado actual de la reserva (${actual.estado_reserva}) no es válido.`,
+		);
+		error.status = 409;
+		throw error;
+	}
+
+	if (actual.estado_reserva === estado) {
+		const error = new Error("La reserva ya tiene el estado seleccionado.");
+		error.status = 409;
+		throw error;
+	}
+
+	if (!estadosSiguientes.includes(estado)) {
+		const error = new Error(
+			`No está permitido cambiar una reserva de ${actual.estado_reserva} a ${estado}.`,
+		);
+		error.status = 409;
+		throw error;
+	}
+
+	// 4. Actualizar el estado de la reserva.
+	const actualizacion = await client.query(
+		`
+		UPDATE recepcion.reserva
+		SET
+			estado = $2,
+			updated_at = NOW()
+		WHERE reserva_id = $1
+		RETURNING
+			reserva_id,
+			codigo_reserva,
+			estado,
+			condicion,
+			hospedaje_id,
+			updated_at;
+		`,
+		[reservaId, estado],
+	);
+
+	const reservaActualizada = actualizacion.rows[0];
+
+	// 5. Registrar el cambio en el historial.
+	await client.query(
+		`
+		INSERT INTO recepcion.historial_reserva (
+			reserva_id,
+			usuario_id,
+			accion,
+			datos_anteriores,
+			datos_nuevos,
+			observaciones
+		)
+		VALUES (
+			$1,
+			$2,
+			'CAMBIO_ESTADO',
+			$3::JSONB,
+			$4::JSONB,
+			$5
+		);
+		`,
+		[
+			reservaId,
+			usuario_id,
+			JSON.stringify({
+				estado: actual.estado_reserva,
+				condicion: actual.condicion,
+			}),
+			JSON.stringify({
+				estado: reservaActualizada.estado,
+				condicion: reservaActualizada.condicion,
+			}),
+			observaciones,
+		],
+	);
+
+	return {
+		...reservaActualizada,
+		estado_anterior: actual.estado_reserva,
+		estado_nuevo: reservaActualizada.estado,
+	};
+};
+
 module.exports = {
 	consultarDisponibilidad,
 	registrarReserva,
 
 	obtenerReservaPorId,
 	listarReservas,
+
+	modificarPeriodoReserva,
+	consultarHabitacionesDisponibles,
+	cambiarHabitacion,
+	cambiarEstadoReserva,
 };

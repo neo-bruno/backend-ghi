@@ -32,6 +32,8 @@ const metodoPagoRouter = require("../modules/reservas/metodo-pago/metodoPago.rou
 
 const cuentaBancariaRoutes = require("../modules/contabilidad/cuenta-bancaria/cuentaBancaria.routes");
 
+const configuracionContableRoutes = require("../modules/contabilidad/configuracion-contable/routes");
+
 // RUTAS
 router.use("/autenticacion", autenticacionRoutes);
 router.use("/usuarios", usuariosRoutes);
@@ -66,5 +68,7 @@ router.use("/contabilidad/caja", cajaRouter);
 router.use("/contabilidad/cuenta-bancaria", cuentaBancariaRoutes);
 // RUTAS DE COMUN
 router.use("/comun/persona", personaRoutes);
+
+router.use("/contabilidad/configuracion-contable", configuracionContableRoutes);
 
 module.exports = router;

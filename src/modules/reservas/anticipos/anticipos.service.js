@@ -57,6 +57,10 @@ const registrarAnticipo = async (datos, usuarioId, clientExterno = null) => {
 		// 2. BLOQUEAR Y VERIFICAR LA RESERVA
 		// --------------------------------------------------
 
+		// --------------------------------------------------
+		// 2. BLOQUEAR Y VALIDAR LA RESERVA
+		// --------------------------------------------------
+
 		const reserva = await anticiposRepository.consultarReserva(
 			client,
 			Number(reserva_id),
@@ -68,8 +72,24 @@ const registrarAnticipo = async (datos, usuarioId, clientExterno = null) => {
 			throw error;
 		}
 
+		if (!["PENDIENTE", "CONFIRMADA"].includes(reserva.estado)) {
+			const error = new Error(
+				"No se pueden registrar anticipos para reservas que no estén pendientes o confirmadas.",
+			);
+			error.statusCode = 409;
+			throw error;
+		}
+
+		if (reserva.condicion !== "HABILITADO") {
+			const error = new Error(
+				"La reserva no está habilitada para recibir anticipos.",
+			);
+			error.statusCode = 409;
+			throw error;
+		}
+
 		// --------------------------------------------------
-		// 3. VALIDAR MÉTODO DE PAGO
+		// 3. VALIDAR MÉTODO DE PAGO Y REFERENCIA
 		// --------------------------------------------------
 
 		const metodoPago = await anticiposRepository.consultarMetodoPago(
@@ -87,32 +107,33 @@ const registrarAnticipo = async (datos, usuarioId, clientExterno = null) => {
 			const error = new Error(
 				"Para registrar anticipos solamente se permite EFECTIVO o QR.",
 			);
-
 			error.statusCode = 400;
 			throw error;
 		}
 
-		// La referencia QR es opcional; se almacena si el usuario la proporciona.
+		const referenciaTexto =
+			referencia == null ? null : String(referencia).trim() || null;
 
 		// --------------------------------------------------
-		// 4. OBTENER CUENTA DE TESORERÍA
+		// 4. CONSULTAR Y BLOQUEAR APERTURA ACTIVA
 		// --------------------------------------------------
-
-		const cuentaTesoreria = await anticiposRepository.consultarCuentaTesoreria(
-			client,
-			metodoPago.codigo,
-		);
-
-		// --------------------------------------------------
-		// 5. CONSULTAR APERTURA DEL USUARIO
-		// --------------------------------------------------
-
-		const aperturaObligatoria = true;
 
 		const apertura = await anticiposRepository.consultarAperturaActiva(
 			client,
 			usuarioId,
-			aperturaObligatoria,
+			metodoPago.codigo,
+		);
+
+		// --------------------------------------------------
+		// 5. RESOLVER CUENTA DE TESORERÍA DESDE LA APERTURA
+		// --------------------------------------------------
+
+		const tipoEsperado = metodoPago.codigo === "EFECTIVO" ? "CAJA" : "BANCO";
+
+		const cuentaTesoreria = await anticiposRepository.consultarCuentaTesoreria(
+			client,
+			apertura.cuenta_tesoreria_id,
+			tipoEsperado,
 		);
 
 		// --------------------------------------------------
@@ -133,7 +154,7 @@ const registrarAnticipo = async (datos, usuarioId, clientExterno = null) => {
 			metodo_pago_id: Number(metodo_pago_id),
 			numero_pago: numeroPago,
 			importe: importeTexto,
-			referencia: referencia ? String(referencia).trim() : null,
+			referencia: referenciaTexto,
 			comprobante_url,
 			observaciones,
 		});

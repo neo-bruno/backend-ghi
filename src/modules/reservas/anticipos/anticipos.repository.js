@@ -1,17 +1,15 @@
-const CUENTA_TESORERIA_EFECTIVO = 3;
-const CUENTA_TESORERIA_QR = 5;
-
 const consultarReserva = async (client, reservaId) => {
 	const query = `
     SELECT
-      r.reserva_id
+      r.reserva_id,
+      r.estado,
+      r.condicion
     FROM recepcion.reserva r
     WHERE r.reserva_id = $1
-    FOR UPDATE
+    FOR UPDATE OF r
   `;
 
 	const { rows } = await client.query(query, [reservaId]);
-
 	return rows[0] || null;
 };
 
@@ -29,8 +27,136 @@ const consultarMetodoPago = async (client, metodoPagoId) => {
   `;
 
 	const { rows } = await client.query(query, [metodoPagoId]);
-
 	return rows[0] || null;
+};
+
+const consultarAperturaActiva = async (client, usuarioId, metodoCodigo) => {
+	const query = `
+    SELECT
+      ac.apertura_id,
+      ac.caja_id,
+      ac.usuario_id,
+      ac.estado,
+      ac.fecha_apertura,
+      ac.cuenta_bancaria_qr_id,
+      c.cuenta_tesoreria_id AS cuenta_efectivo_id,
+      cb.cuenta_tesoreria_id AS cuenta_qr_tesoreria_id,
+      cb.activo AS cuenta_bancaria_activa,
+      CASE
+        WHEN $2 = 'EFECTIVO' THEN c.cuenta_tesoreria_id
+        WHEN $2 = 'QR' THEN cb.cuenta_tesoreria_id
+      END AS cuenta_tesoreria_id
+    FROM contabilidad.apertura_caja ac
+    INNER JOIN contabilidad.caja c
+      ON c.caja_id = ac.caja_id
+    LEFT JOIN contabilidad.cuenta_bancaria cb
+      ON cb.cuenta_bancaria_id = ac.cuenta_bancaria_qr_id
+    WHERE ac.usuario_id = $1
+      AND ac.estado = 'ABIERTA'
+      AND ac.fecha_cierre IS NULL
+      AND c.activo = TRUE
+    ORDER BY ac.fecha_apertura DESC, ac.apertura_id DESC
+    LIMIT 1
+    FOR UPDATE OF ac
+  `;
+
+	const { rows } = await client.query(query, [usuarioId, metodoCodigo]);
+	const apertura = rows[0] || null;
+
+	if (!apertura) {
+		const error = new Error(
+			"No tienes una apertura de caja activa para registrar el anticipo.",
+		);
+		error.statusCode = 409;
+		throw error;
+	}
+
+	if (metodoCodigo === "EFECTIVO" && !apertura.cuenta_efectivo_id) {
+		const error = new Error(
+			"La caja no tiene una cuenta de efectivo configurada.",
+		);
+		error.statusCode = 409;
+		throw error;
+	}
+
+	if (metodoCodigo === "QR") {
+		if (!apertura.cuenta_bancaria_qr_id || !apertura.cuenta_qr_tesoreria_id) {
+			const error = new Error(
+				"La apertura no tiene una cuenta bancaria QR histórica asociada.",
+			);
+			error.statusCode = 409;
+			throw error;
+		}
+
+		if (!apertura.cuenta_bancaria_activa) {
+			const error = new Error(
+				"La cuenta bancaria QR asociada a la apertura está inactiva.",
+			);
+			error.statusCode = 409;
+			throw error;
+		}
+	}
+
+	if (!apertura.cuenta_tesoreria_id) {
+		const error = new Error(
+			"No se pudo determinar la cuenta de Tesorería para el anticipo.",
+		);
+		error.statusCode = 409;
+		throw error;
+	}
+
+	return apertura;
+};
+
+const consultarCuentaTesoreria = async (
+	client,
+	cuentaTesoreriaId,
+	tipoEsperado,
+) => {
+	const query = `
+    SELECT
+      cuenta_tesoreria_id,
+      nombre,
+      tipo,
+      moneda,
+      activo
+    FROM contabilidad.cuenta_tesoreria
+    WHERE cuenta_tesoreria_id = $1
+    FOR UPDATE
+  `;
+
+	const { rows } = await client.query(query, [cuentaTesoreriaId]);
+	const cuenta = rows[0];
+
+	if (!cuenta) {
+		const error = new Error("No existe la cuenta de Tesorería asociada.");
+		error.statusCode = 409;
+		throw error;
+	}
+
+	if (!cuenta.activo) {
+		const error = new Error("La cuenta de Tesorería está inactiva.");
+		error.statusCode = 409;
+		throw error;
+	}
+
+	if (cuenta.tipo !== tipoEsperado) {
+		const error = new Error(
+			"El tipo de cuenta de Tesorería no corresponde al método de pago.",
+		);
+		error.statusCode = 409;
+		throw error;
+	}
+
+	if (cuenta.moneda !== "BOB") {
+		const error = new Error(
+			"La cuenta de Tesorería debe estar configurada en BOB.",
+		);
+		error.statusCode = 409;
+		throw error;
+	}
+
+	return cuenta;
 };
 
 const obtenerNumeroPago = async (client, reservaId) => {
@@ -41,7 +167,6 @@ const obtenerNumeroPago = async (client, reservaId) => {
   `;
 
 	const { rows } = await client.query(query, [reservaId]);
-
 	return rows[0].numero_pago;
 };
 
@@ -59,9 +184,7 @@ const crearPago = async (client, datos) => {
       estado,
       observaciones
     )
-    VALUES (
-      $1, $2, $3, $4, NOW(), $5, $6, $7, 'REGISTRADO', $8
-    )
+    VALUES ($1, $2, $3, $4, NOW(), $5, $6, $7, 'REGISTRADO', $8)
     RETURNING *
   `;
 
@@ -77,24 +200,21 @@ const crearPago = async (client, datos) => {
 	];
 
 	const { rows } = await client.query(query, values);
-
 	return rows[0];
 };
 
 const crearDetallePago = async (client, datos) => {
 	const query = `
-    INSERT INTO recepcion.detalle_pago (
-      pago_id,
-      concepto,
-      importe
-    )
+    INSERT INTO recepcion.detalle_pago (pago_id, concepto, importe)
     VALUES ($1, $2, $3)
     RETURNING *
   `;
 
-	const values = [datos.pago_id, datos.concepto, datos.importe];
-
-	const { rows } = await client.query(query, values);
+	const { rows } = await client.query(query, [
+		datos.pago_id,
+		datos.concepto,
+		datos.importe,
+	]);
 
 	return rows[0];
 };
@@ -111,17 +231,15 @@ const crearAnticipo = async (client, datos) => {
     RETURNING *
   `;
 
-	const values = [datos.pago_id, datos.reserva_id, datos.importe];
-
-	const { rows } = await client.query(query, values);
+	const { rows } = await client.query(query, [
+		datos.pago_id,
+		datos.reserva_id,
+		datos.importe,
+	]);
 
 	return rows[0];
 };
 
-/**
- * Registra el movimiento informativo del anticipo en GHI.
- * El anticipo es un abono a favor del huésped.
- */
 const crearMovimientoCuenta = async (client, datos) => {
 	const query = `
     INSERT INTO recepcion.movimiento_cuenta (
@@ -135,140 +253,31 @@ const crearMovimientoCuenta = async (client, datos) => {
       observaciones,
       registrado_por_usuario_id
     )
-    VALUES (
-      $1, $2, 'ANTICIPO', $3, NOW(), 0, $4, $5, $6
-    )
+    VALUES ($1, $2, 'ANTICIPO', $3, NOW(), 0, $4, $5, $6)
     RETURNING *
   `;
 
-	const values = [
+	const { rows } = await client.query(query, [
 		datos.pago_id,
 		datos.anticipo_id,
 		datos.concepto,
 		datos.importe,
 		datos.observaciones,
 		datos.usuario_id,
-	];
-
-	const { rows } = await client.query(query, values);
+	]);
 
 	return rows[0];
 };
 
-/**
- * Obtiene y bloquea la cuenta de tesorería correspondiente.
- */
-const consultarCuentaTesoreria = async (client, metodoCodigo) => {
-	const cuentas = {
-		EFECTIVO: {
-			cuenta_tesoreria_id: CUENTA_TESORERIA_EFECTIVO,
-			tipo: "CAJA",
-		},
-		QR: {
-			cuenta_tesoreria_id: CUENTA_TESORERIA_QR,
-			tipo: "BANCO",
-		},
-	};
-
-	const configuracion = cuentas[metodoCodigo];
-
-	if (!configuracion) {
-		throw new Error("Método de pago no permitido para anticipos.");
-	}
-
-	const query = `
-    SELECT
-      cuenta_tesoreria_id,
-      nombre,
-      tipo,
-      moneda,
-      activo
-    FROM contabilidad.cuenta_tesoreria
-    WHERE cuenta_tesoreria_id = $1
-    FOR UPDATE
-  `;
-
-	const { rows } = await client.query(query, [
-		configuracion.cuenta_tesoreria_id,
-	]);
-
-	const cuenta = rows[0];
-
-	if (!cuenta) {
-		throw new Error("No existe la cuenta de tesorería configurada.");
-	}
-
-	if (!cuenta.activo) {
-		throw new Error("La cuenta de tesorería está inactiva.");
-	}
-
-	if (cuenta.tipo !== configuracion.tipo) {
-		throw new Error("El tipo de cuenta de tesorería no es válido.");
-	}
-
-	if (cuenta.moneda !== "BOB") {
-		throw new Error("La cuenta de tesorería debe estar configurada en BOB.");
-	}
-
-	return cuenta;
-};
-
-/**
- * Busca la apertura ABIERTA del usuario autenticado,
- * correspondiente a la caja vinculada a la cuenta de efectivo.
- *
- * EFECTIVO: la apertura es obligatoria.
- * QR: la apertura es opcional y se utiliza solo como trazabilidad.
- *
- * FOR UPDATE evita que la apertura sea cerrada simultáneamente
- * mientras se registra el movimiento.
- */
-const consultarAperturaActiva = async (client, usuarioId, obligatoria) => {
-	const query = `
-    SELECT
-      ac.apertura_id,
-      ac.caja_id,
-      ac.usuario_id,
-      ac.estado,
-      ac.fecha_apertura
-    FROM contabilidad.apertura_caja ac
-    INNER JOIN contabilidad.caja c
-      ON c.caja_id = ac.caja_id
-    WHERE ac.usuario_id = $1
-      AND ac.estado = 'ABIERTA'
-      AND ac.fecha_cierre IS NULL
-      AND c.cuenta_tesoreria_id = $2
-      AND c.activo = TRUE
-    ORDER BY
-      ac.fecha_apertura DESC,
-      ac.apertura_id DESC
-    LIMIT 1
-    FOR UPDATE OF ac
-  `;
-
-	const { rows } = await client.query(query, [
-		usuarioId,
-		CUENTA_TESORERIA_EFECTIVO,
-	]);
-
-	const apertura = rows[0] || null;
-
-	if (!apertura && obligatoria) {
+const crearMovimientoTesoreria = async (client, datos) => {
+	if (!datos.apertura_id) {
 		const error = new Error(
-			"No tienes una apertura de caja activa para registrar el anticipo en efectivo.",
+			"El movimiento de Tesorería debe estar asociado a una apertura.",
 		);
-
 		error.statusCode = 409;
 		throw error;
 	}
 
-	return apertura;
-};
-
-/**
- * Registra el movimiento financiero en CHI.
- */
-const crearMovimientoTesoreria = async (client, datos) => {
 	const query = `
     INSERT INTO contabilidad.movimiento_tesoreria (
       cuenta_tesoreria_id,
@@ -296,7 +305,7 @@ const crearMovimientoTesoreria = async (client, datos) => {
     RETURNING *
   `;
 
-	const values = [
+	const { rows } = await client.query(query, [
 		datos.cuenta_tesoreria_id,
 		datos.metodo_pago_id,
 		datos.apertura_id,
@@ -305,9 +314,7 @@ const crearMovimientoTesoreria = async (client, datos) => {
 		datos.referencia,
 		datos.descripcion,
 		datos.usuario_id,
-	];
-
-	const { rows } = await client.query(query, values);
+	]);
 
 	return rows[0];
 };
@@ -315,12 +322,12 @@ const crearMovimientoTesoreria = async (client, datos) => {
 module.exports = {
 	consultarReserva,
 	consultarMetodoPago,
+	consultarAperturaActiva,
+	consultarCuentaTesoreria,
 	obtenerNumeroPago,
 	crearPago,
 	crearDetallePago,
 	crearAnticipo,
 	crearMovimientoCuenta,
-	consultarCuentaTesoreria,
-	consultarAperturaActiva,
 	crearMovimientoTesoreria,
 };

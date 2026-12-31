@@ -364,9 +364,167 @@ const obtenerReservaPorId = async (reservaId) => {
 	}
 };
 
+// MODIFICAR PERÍODO DE UNA RESERVA
+const modificarPeriodoReserva = async (reservaId, datos) => {
+	const id = validarEntero(reservaId, "reservaId", 1);
+	const periodo = validarPeriodo(datos);
+
+	const client = await pool.connect();
+
+	try {
+		await client.query("BEGIN");
+
+		const resultado = await repository.modificarPeriodoReserva(
+			client,
+			id,
+			periodo,
+		);
+
+		await client.query("COMMIT");
+
+		return resultado;
+	} catch (error) {
+		await client.query("ROLLBACK");
+		throw error;
+	} finally {
+		client.release();
+	}
+};
+
+// CONSULTAR HABITACIONES DISPONIBLES PARA CAMBIAR UNA RESERVA
+const consultarHabitacionesDisponibles = async (reservaId) => {
+	const id = validarEntero(reservaId, "reservaId", 1);
+
+	const client = await pool.connect();
+
+	try {
+		const resultado = await repository.consultarHabitacionesDisponibles(
+			client,
+			id,
+		);
+
+		if (!resultado) {
+			throw crearError("La reserva solicitada no existe.", 404);
+		}
+
+		return resultado;
+	} finally {
+		client.release();
+	}
+};
+
+// CAMBIAR HABITACIÓN Y TARIFA DE UNA RESERVA
+const cambiarHabitacion = async (reservaId, datos) => {
+	const id = validarEntero(reservaId, "reservaId", 1);
+
+	const habitacionId = validarEntero(datos.habitacion_id, "habitacion_id", 1);
+
+	const precioNoche = Number(datos.precio_noche);
+
+	if (
+		datos.precio_noche === undefined ||
+		datos.precio_noche === null ||
+		datos.precio_noche === "" ||
+		!Number.isFinite(precioNoche) ||
+		precioNoche <= 0
+	) {
+		throw crearError("El precio por noche no es válido.");
+	}
+
+	const client = await pool.connect();
+
+	try {
+		await client.query("BEGIN");
+
+		const resultado = await repository.cambiarHabitacion(
+			client,
+			id,
+			habitacionId,
+			precioNoche,
+		);
+
+		await client.query("COMMIT");
+
+		return resultado;
+	} catch (error) {
+		await client.query("ROLLBACK");
+		throw error;
+	} finally {
+		client.release();
+	}
+};
+
+// CAMBIAR ESTADO DE UNA RESERVA
+const cambiarEstadoReserva = async (reservaId, datos, usuarioId) => {
+	const id = validarEntero(reservaId, "reservaId", 1);
+
+	const usuario = validarEntero(usuarioId, "usuario_id", 1);
+
+	const estadosPermitidos = [
+		"PENDIENTE",
+		"CONFIRMADA",
+		"LLEGO",
+		"NO_LLEGO",
+		"CANCELADA",
+	];
+
+	if (!datos || typeof datos !== "object" || Array.isArray(datos)) {
+		throw crearError("Los datos para cambiar el estado no son válidos.");
+	}
+
+	const estado = datos.estado?.trim().toUpperCase();
+
+	if (
+		typeof estado !== "string" ||
+		!estadosPermitidos.includes(estado)
+	) {
+		throw crearError("El estado de la reserva no es válido.");
+	}
+
+	let observaciones = null;
+
+	if (datos.observaciones !== undefined && datos.observaciones !== null) {
+		if (typeof datos.observaciones !== "string") {
+			throw crearError("Las observaciones deben ser un texto válido.");
+		}
+
+		observaciones = datos.observaciones.trim() || null;
+	}
+
+	const client = await pool.connect();
+
+	try {
+		await client.query("BEGIN");
+
+		const resultado = await repository.cambiarEstadoReserva(client, id, {
+			estado: estado,
+			usuario_id: usuario,
+			observaciones,
+		});
+
+		if (!resultado) {
+			throw crearError("La reserva solicitada no existe.", 404);
+		}
+
+		await client.query("COMMIT");
+
+		return resultado;
+	} catch (error) {
+		await client.query("ROLLBACK");
+		throw error;
+	} finally {
+		client.release();
+	}
+};
+
 module.exports = {
 	consultarDisponibilidad,
 	registrarReserva,
 	listarReservas,
 	obtenerReservaPorId,
+
+	modificarPeriodoReserva,
+	consultarHabitacionesDisponibles,
+	cambiarHabitacion,
+	cambiarEstadoReserva,
 };
