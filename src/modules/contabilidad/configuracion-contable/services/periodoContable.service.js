@@ -65,6 +65,12 @@ const getById = async (id) => {
 	return periodo;
 };
 
+const getDetalleById = async (id) => {
+	const periodo = await repository.getDetalleById(id);
+	if (!periodo) throw crearError("El periodo contable no existe.", 404);
+	return periodo;
+};
+
 // Crear periodo contable.
 const create = async (datos) => {
 	const datosValidados = validator.validarCreacion(datos);
@@ -174,6 +180,7 @@ const cerrar = async (id, usuarioCierreId) => {
 module.exports = {
 	getAll,
 	getById,
+	getDetalleById,
 	create,
 	update,
 	cerrar,

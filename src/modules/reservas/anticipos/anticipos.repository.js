@@ -119,6 +119,7 @@ const consultarCuentaTesoreria = async (
       nombre,
       tipo,
       moneda,
+      cuenta_contable_id,
       activo
     FROM contabilidad.cuenta_tesoreria
     WHERE cuenta_tesoreria_id = $1
@@ -319,6 +320,76 @@ const crearMovimientoTesoreria = async (client, datos) => {
 	return rows[0];
 };
 
+const consultarDatosDescripcionReserva = async (client, reservaId) => {
+	const query = `
+		SELECT
+			r.reserva_id,
+			r.codigo_reserva,
+			COALESCE(
+				NULLIF(
+					TRIM(CONCAT_WS(' ', p.nombres, p.apellidos)),
+					''
+				),
+				'Huésped no identificado'
+			) AS huesped,
+			h.numero AS numero_habitacion,
+			h.nombre AS nombre_habitacion,
+			TO_CHAR(hosp.fecha_inicial, 'DD/MM/YYYY') AS fecha_inicial,
+			TO_CHAR(hosp.fecha_final, 'DD/MM/YYYY') AS fecha_final
+		FROM recepcion.reserva r
+		INNER JOIN recepcion.hospedaje hosp
+			ON hosp.hospedaje_id = r.hospedaje_id
+		INNER JOIN recepcion.habitacion h
+			ON h.habitacion_id = r.habitacion_id
+		LEFT JOIN LATERAL (
+			SELECT
+				persona.nombres,
+				persona.apellidos
+			FROM recepcion.persona_reserva pr
+			INNER JOIN comun.persona persona
+				ON persona.persona_id = pr.persona_id
+			WHERE pr.reserva_id = r.reserva_id
+				AND pr.es_titular = TRUE
+			LIMIT 1
+		) p ON TRUE
+		WHERE r.reserva_id = $1
+	`;
+
+	const { rows } = await client.query(query, [reservaId]);
+
+	if (!rows.length) {
+		const error = new Error(
+			"No se encontraron los datos de la reserva para generar la descripción.",
+		);
+		error.statusCode = 404;
+		throw error;
+	}
+
+	return rows[0];
+};
+
+const listarMetodosPago = async (client) => {
+	const query = `
+		SELECT
+			metodo_pago_id,
+			codigo,
+			nombre,
+			requiere_referencia
+		FROM recepcion.metodo_pago
+		WHERE estado = 'ACTIVO'
+			AND codigo IN ('EFECTIVO', 'QR')
+		ORDER BY
+			CASE codigo
+				WHEN 'EFECTIVO' THEN 1
+				WHEN 'QR' THEN 2
+				ELSE 3
+			END
+	`;
+
+	const { rows } = await client.query(query);
+	return rows;
+};
+
 module.exports = {
 	consultarReserva,
 	consultarMetodoPago,
@@ -330,4 +401,6 @@ module.exports = {
 	crearAnticipo,
 	crearMovimientoCuenta,
 	crearMovimientoTesoreria,
+	consultarDatosDescripcionReserva,
+	listarMetodosPago,
 };

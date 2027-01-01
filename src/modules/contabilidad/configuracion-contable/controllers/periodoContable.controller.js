@@ -34,6 +34,15 @@ const getById = async (req, res, next) => {
 	}
 };
 
+const getDetalleById = async (req, res, next) => {
+	try {
+		const periodo = await service.getDetalleById(req.params.id);
+		return res.status(200).json({ success: true, data: periodo });
+	} catch (error) {
+		next(error);
+	}
+};
+
 // POST: Crear periodo.
 const create = async (req, res, next) => {
 	try {
@@ -68,7 +77,10 @@ const update = async (req, res, next) => {
 const cerrar = async (req, res, next) => {
 	try {
 		// El usuario de cierre se toma de la identidad verificada (token), nunca del body.
-		const periodo = await service.cerrar(req.params.id, req.usuario?.usuario_id);
+		const periodo = await service.cerrar(
+			req.params.id,
+			req.usuario?.usuario_id,
+		);
 
 		return res.status(200).json({
 			success: true,
@@ -83,6 +95,7 @@ const cerrar = async (req, res, next) => {
 module.exports = {
 	getAll,
 	getById,
+	getDetalleById,
 	create,
 	update,
 	cerrar,

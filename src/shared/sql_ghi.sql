@@ -1290,12 +1290,25 @@ ALTER FUNCTION contabilidad.fn_proteger_asiento_contabilizado() OWNER TO postgre
 CREATE FUNCTION contabilidad.fn_proteger_detalle_asiento_contabilizado() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
-DECLARE v_asiento INTEGER; v_estado estado_asiento_enum;
+DECLARE
+  v_asiento INTEGER;
+  v_estado contabilidad.estado_asiento_enum;
 BEGIN
   v_asiento := CASE WHEN TG_OP = 'DELETE' THEN OLD.asiento_id ELSE NEW.asiento_id END;
-  SELECT estado INTO v_estado FROM asiento_contable WHERE asiento_id = v_asiento;
-  IF v_estado = 'CONTABILIZADO' THEN RAISE EXCEPTION 'No se pueden modificar detalles de un asiento contabilizado'; END IF;
-  IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
+
+  SELECT ac.estado
+    INTO v_estado
+    FROM contabilidad.asiento_contable AS ac
+   WHERE ac.asiento_id = v_asiento;
+
+  IF v_estado = 'CONTABILIZADO' THEN
+    RAISE EXCEPTION 'No se pueden modificar detalles de un asiento contabilizado';
+  END IF;
+
+  IF TG_OP = 'DELETE' THEN
+    RETURN OLD;
+  END IF;
+  RETURN NEW;
 END $$;
 
 
@@ -2054,12 +2067,25 @@ CREATE TABLE contabilidad.asiento_contable (
     usuario_id integer NOT NULL,
     fecha_contabilizacion timestamp with time zone,
     asiento_referencia_id integer,
+    -- Trazabilidad del evento operativo que genero el asiento
+    fecha_origen date,
+    origen_tipo character varying(50),
+    origen_id character varying(100),
+    -- Evita generar dos veces el mismo asiento desde el backend
+    idempotency_key character varying(150),
     created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     CONSTRAINT asiento_contable_check CHECK ((((regla_id IS NULL) AND (regla_version IS NULL)) OR ((regla_id IS NOT NULL) AND (regla_version IS NOT NULL)))),
     CONSTRAINT asiento_contable_check1 CHECK (((estado <> 'CONTABILIZADO'::contabilidad.estado_asiento_enum) OR (fecha_contabilizacion IS NOT NULL))),
     CONSTRAINT asiento_contable_numero_asiento_check CHECK ((numero_asiento > 0)),
-    CONSTRAINT asiento_contable_regla_version_check CHECK (((regla_version IS NULL) OR (regla_version > 0)))
+    CONSTRAINT asiento_contable_regla_version_check CHECK (((regla_version IS NULL) OR (regla_version > 0))),
+    CONSTRAINT ck_asiento_origen_completo CHECK (
+        (origen_tipo IS NULL AND origen_id IS NULL) OR
+        (origen_tipo IS NOT NULL AND btrim(origen_tipo) <> '' AND origen_id IS NOT NULL AND btrim(origen_id) <> '')
+    ),
+    CONSTRAINT ck_asiento_idempotency_no_vacia CHECK (
+        idempotency_key IS NULL OR btrim(idempotency_key) <> ''
+    )
 );
 
 
@@ -18375,14 +18401,9 @@ ALTER TABLE ONLY recepcion.tipo_servicio_habitacion
 -- incremental independiente, con respaldo y plan de rollback.
 -- ============================================================================
 
-BEGIN;
-
-ALTER TABLE contabilidad.asiento_contable
-    ADD COLUMN IF NOT EXISTS fecha_origen date,
-    ADD COLUMN IF NOT EXISTS origen_tipo character varying(50),
-    ADD COLUMN IF NOT EXISTS origen_id character varying(100),
-    ADD COLUMN IF NOT EXISTS idempotency_key character varying(150);
-
+-- Las columnas de trazabilidad/idempotencia ya forman parte del CREATE TABLE
+-- contabilidad.asiento_contable. Se crean indices parciales para mantener
+-- unicidad solo cuando se informa una clave/origen.
 COMMENT ON COLUMN contabilidad.asiento_contable.fecha_origen IS
     'Fecha del evento operativo que origina el asiento; puede diferir de la fecha contable.';
 COMMENT ON COLUMN contabilidad.asiento_contable.origen_tipo IS
@@ -18392,15 +18413,13 @@ COMMENT ON COLUMN contabilidad.asiento_contable.origen_id IS
 COMMENT ON COLUMN contabilidad.asiento_contable.idempotency_key IS
     'Clave idempotente para impedir la generacion duplicada de un asiento desde el backend.';
 
-CREATE UNIQUE INDEX IF NOT EXISTS uq_asiento_idempotency
+CREATE UNIQUE INDEX uq_asiento_idempotency
     ON contabilidad.asiento_contable (idempotency_key)
     WHERE idempotency_key IS NOT NULL;
 
-CREATE UNIQUE INDEX IF NOT EXISTS uq_asiento_origen
+CREATE UNIQUE INDEX uq_asiento_origen
     ON contabilidad.asiento_contable (origen_tipo, origen_id)
     WHERE origen_tipo IS NOT NULL AND origen_id IS NOT NULL;
-
-COMMIT;
 
 -- ============================================================================
 -- MATRIZ DE ADAPTACION DE TABLAS CHI

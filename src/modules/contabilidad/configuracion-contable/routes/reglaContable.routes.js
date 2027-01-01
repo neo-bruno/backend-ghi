@@ -1,7 +1,10 @@
 const express = require("express");
 const controller = require("../controllers/reglaContable.controller");
+const autenticar = require("../../../../middlewares/autenticacion");
 const authorize = require("../../../../middlewares/autorizacion");
 const router = express.Router();
+
+router.use(autenticar);
 
 router.get("/", authorize("CONTABILIDAD_REGLA_CONTABLE_CONSULTAR"), controller.getAll);
 router.get("/:id", authorize("CONTABILIDAD_REGLA_CONTABLE_CONSULTAR"), controller.getById);

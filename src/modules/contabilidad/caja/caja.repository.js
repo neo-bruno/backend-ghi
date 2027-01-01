@@ -272,7 +272,7 @@ const listarMovimientosApertura = async (client, aperturaId) => {
         ON mp.metodo_pago_id = mt.metodo_pago_id
      WHERE mt.apertura_id = $1
        AND mt.estado = 'CONFIRMADO'
-     ORDER BY mt.fecha_movimiento, mt.movimiento_id`,
+     ORDER BY mt.fecha_movimiento DESC, mt.movimiento_id DESC`,
 		[aperturaId],
 	);
 

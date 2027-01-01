@@ -3,10 +3,17 @@ const router = express.Router();
 
 const controller = require("./reservas.controller");
 
+const anticiposRoutes = require("./anticipos/anticipos.routes");
+
 const autenticar = require("../../middlewares/autenticacion");
 const autorizar = require("../../middlewares/autorizacion");
 
 router.use(autenticar);
+// ==========================================
+// PAGOS Y ANTICIPOS DE RESERVAS
+// ==========================================
+router.use("/anticipos", anticiposRoutes);
+
 
 // CONSULTA DE DISPONIBILIDAD POR FECHA Y HORA
 router.get("/disponibilidad", autorizar("RESERVA_CONSULTAR"), controller.consultarDisponibilidad,);

@@ -40,6 +40,26 @@ const registrarAnticipo = async (req, res) => {
 	}
 };
 
+const listarMetodosPago = async (req, res) => {
+	try {
+		const metodos = await anticiposService.listarMetodosPago();
+
+		return res.status(200).json({
+			success: true,
+			message: "Métodos de pago consultados correctamente.",
+			data: metodos,
+		});
+	} catch (error) {
+		console.error("Error al consultar métodos de pago:", error);
+
+		return res.status(500).json({
+			success: false,
+			message: "Ocurrió un error al consultar los métodos de pago.",
+		});
+	}
+};
+
 module.exports = {
 	registrarAnticipo,
+	listarMetodosPago,
 };

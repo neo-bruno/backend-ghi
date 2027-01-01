@@ -1,6 +1,17 @@
 const { pool } = require("../../../config/database");
 
 const anticiposRepository = require("./anticipos.repository");
+const motorContable = require("../../contabilidad/asientos/motorContable.service");
+
+const generarDescripcionAnticipo = (reserva, numeroPago) => {
+	return [
+		`ANTICIPO ${reserva.codigo_reserva}`,
+		reserva.huesped,
+		`HAB. ${reserva.numero_habitacion} - ${reserva.nombre_habitacion}`,
+		`${reserva.fecha_inicial} AL ${reserva.fecha_final}`,
+		`PAGO #${numeroPago}`,
+	].join(" | ");
+};
 
 const registrarAnticipo = async (datos, usuarioId, clientExterno = null) => {
 	const {
@@ -45,7 +56,7 @@ const registrarAnticipo = async (datos, usuarioId, clientExterno = null) => {
 		throw error;
 	}
 
-	// Una referencia vacía se interpreta como null; es opcional.
+	// La referencia se normaliza y se valida según el método de pago.
 
 	const administraTransaccion = !clientExterno;
 	const client = clientExterno || (await pool.connect());
@@ -111,8 +122,21 @@ const registrarAnticipo = async (datos, usuarioId, clientExterno = null) => {
 			throw error;
 		}
 
-		const referenciaTexto =
-			referencia == null ? null : String(referencia).trim() || null;
+		const referenciaTexto = referencia == null ? null : String(referencia).trim() || null;
+
+		// QR siempre exige referencia.
+		const requiereReferencia = metodoPago.codigo === "QR" || metodoPago.requiere_referencia === true;
+
+		if (requiereReferencia && !referenciaTexto) {
+			const error = new Error(
+				metodoPago.codigo === "QR"
+					? "Para registrar un pago por QR debes ingresar el número de referencia u operación."
+					: `El método de pago ${metodoPago.nombre} requiere una referencia.`,
+			);
+
+			error.statusCode = 400;
+			throw error;
+		}
 
 		// --------------------------------------------------
 		// 4. CONSULTAR Y BLOQUEAR APERTURA ACTIVA
@@ -142,6 +166,17 @@ const registrarAnticipo = async (datos, usuarioId, clientExterno = null) => {
 		const numeroPago = await anticiposRepository.obtenerNumeroPago(
 			client,
 			Number(reserva_id),
+		);
+
+		const datosReservaDescripcion =
+			await anticiposRepository.consultarDatosDescripcionReserva(
+				client,
+				Number(reserva_id),
+			);
+
+		const descripcionAnticipo = generarDescripcionAnticipo(
+			datosReservaDescripcion,
+			numeroPago,
 		);
 
 		// --------------------------------------------------
@@ -193,9 +228,8 @@ const registrarAnticipo = async (datos, usuarioId, clientExterno = null) => {
 		});
 
 		// --------------------------------------------------
-		// 11. MOVIMIENTO FINANCIERO EN CHI
+		// 11. MOVIMIENTO FINANCIERO EN TESORERÍA GHI
 		// --------------------------------------------------
-
 		const movimientoTesoreria =
 			await anticiposRepository.crearMovimientoTesoreria(client, {
 				cuenta_tesoreria_id: cuentaTesoreria.cuenta_tesoreria_id,
@@ -203,13 +237,56 @@ const registrarAnticipo = async (datos, usuarioId, clientExterno = null) => {
 				apertura_id: apertura?.apertura_id ?? null,
 				pago_id: pago.pago_id,
 				importe: importeTexto,
-				referencia: referencia ? String(referencia).trim() : null,
-				descripcion: `ANTICIPO DE RESERVA ${reserva_id} - PAGO ${numeroPago}`,
+				referencia: referenciaTexto,
+				descripcion: descripcionAnticipo,
 				usuario_id: usuarioId,
 			});
 
 		// --------------------------------------------------
-		// 12. CONFIRMAR TRANSACCIÓN
+		// 12. GENERAR ASIENTO CONTABLE BORRADOR (MISMA TRANSACCIÓN)
+		// --------------------------------------------------
+
+		if (!cuentaTesoreria.cuenta_contable_id) {
+			const error = new Error(
+				"La cuenta de Tesorería no tiene una cuenta contable asociada.",
+			);
+			error.statusCode = 409;
+			throw error;
+		}
+
+		const fechaResult = await client.query(
+			"SELECT CURRENT_DATE::text AS fecha_contable",
+		);
+		const codigoEvento =
+			tipoEsperado === "CAJA"
+				? "RECIBIR_ANTICIPO_CAJA"
+				: "RECIBIR_ANTICIPO_BANCO";
+
+		const asiento = await motorContable.generarAsiento(
+			{
+				codigo_evento: codigoEvento,
+				tipo_operacion: "ANTICIPO",
+				fecha_contable: fechaResult.rows[0].fecha_contable,
+				fecha_origen: fechaResult.rows[0].fecha_contable,
+				usuario_id: usuarioId,
+				importe_total: importeTexto,
+				importe_neto: importeTexto,
+				impuesto: 0,
+				importe_origen: importeTexto,
+				descripcion: `ANTICIPO RESERVA ${reserva_id} - PAGO ${numeroPago}`,
+				origen_tipo: "ANTICIPO_RESERVA",
+				origen_id: String(anticipo.anticipo_id),
+				idempotency_key: `ANTICIPO_RESERVA_${anticipo.anticipo_id}`,
+				cuentas_contables_por_rol: {
+					[tipoEsperado]: Number(cuentaTesoreria.cuenta_contable_id),
+				},
+				tesoreria: tipoEsperado,
+			},
+			client,
+		);
+
+		// --------------------------------------------------
+		// 13. CONFIRMAR TRANSACCIÓN
 		// --------------------------------------------------
 
 		if (administraTransaccion) await client.query("COMMIT");
@@ -220,6 +297,7 @@ const registrarAnticipo = async (datos, usuarioId, clientExterno = null) => {
 			anticipo,
 			movimiento,
 			movimiento_tesoreria: movimientoTesoreria,
+			asiento_contable: asiento,
 		};
 	} catch (error) {
 		if (administraTransaccion) await client.query("ROLLBACK");
@@ -229,6 +307,17 @@ const registrarAnticipo = async (datos, usuarioId, clientExterno = null) => {
 	}
 };
 
+const listarMetodosPago = async () => {
+	const client = await pool.connect();
+
+	try {
+		return await anticiposRepository.listarMetodosPago(client);
+	} finally {
+		client.release();
+	}
+};
+
 module.exports = {
 	registrarAnticipo,
+	listarMetodosPago,
 };

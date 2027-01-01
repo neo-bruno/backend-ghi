@@ -1,7 +1,10 @@
 const express = require("express");
 const router = express.Router();
-const controller = require("../controllers/tesoreria.controller");
-const autorizar = require("../../../../middlewares/autorizacion");
+const controller = require("../tesoreria/tesoreria.controller");
+const autenticar = require("../../../middlewares/autenticacion");
+const autorizar = require("../../../middlewares/autorizacion");
+
+router.use(autenticar);
 
 router.get("/cuentas", autorizar("CONTABILIDAD_CUENTA_TESORERIA_CONSULTAR"), controller.listarCuentas);
 router.get("/metodos-pago", autorizar("CONTABILIDAD_CUENTA_TESORERIA_CONSULTAR"), controller.listarMetodosPago);

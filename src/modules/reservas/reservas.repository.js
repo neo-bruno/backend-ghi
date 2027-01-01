@@ -188,7 +188,7 @@ const registrarReserva = async (client, datos) => {
 	}
 
 	// Genera un código único para la reserva.
-	const codigoReserva = `RES-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+	const codigoReserva = `RES-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
 
 	// 1. Crear hospedaje.
 	const hospedaje = await client.query(
@@ -1574,37 +1574,72 @@ const cambiarEstadoReserva = async (client, reservaId, datos) => {
 
 	const reservaActualizada = actualizacion.rows[0];
 
+	// 5. FINALIZAR EL HOSPEDAJE CUANDO LA RESERVA
+	// SE CANCELA O EL HUÉSPED NO SE PRESENTA.
+	let hospedajeActualizado = null;
+
+	if (["CANCELADA", "NO_LLEGO"].includes(estado)) {
+		const finalizacion = await client.query(
+			`
+			UPDATE recepcion.hospedaje
+			SET
+				estado = 'FINALIZADO',
+				updated_at = NOW()
+			WHERE hospedaje_id = $1
+			  AND estado <> 'FINALIZADO'
+			RETURNING
+				hospedaje_id,
+				estado;
+			`,
+			[actual.hospedaje_id],
+		);
+
+		hospedajeActualizado = finalizacion.rows[0] || {
+			hospedaje_id: actual.hospedaje_id,
+			estado: "FINALIZADO",
+		};
+	}
+
 	// 5. Registrar el cambio en el historial.
+
 	await client.query(
 		`
-		INSERT INTO recepcion.historial_reserva (
-			reserva_id,
-			usuario_id,
-			accion,
-			datos_anteriores,
-			datos_nuevos,
-			observaciones
-		)
-		VALUES (
-			$1,
-			$2,
-			'CAMBIO_ESTADO',
-			$3::JSONB,
-			$4::JSONB,
-			$5
-		);
-		`,
+	INSERT INTO recepcion.historial_reserva (
+		reserva_id,
+		usuario_id,
+		accion,
+		datos_anteriores,
+		datos_nuevos,
+		observaciones
+	)
+	VALUES (
+		$1,
+		$2,
+		'CAMBIO_ESTADO',
+		$3::JSONB,
+		$4::JSONB,
+		$5
+	);
+	`,
 		[
 			reservaId,
 			usuario_id,
+
+			// Estado anterior
 			JSON.stringify({
 				estado: actual.estado_reserva,
 				condicion: actual.condicion,
+				estado_hospedaje: actual.estado_hospedaje,
 			}),
+
+			// Estado nuevo
 			JSON.stringify({
 				estado: reservaActualizada.estado,
 				condicion: reservaActualizada.condicion,
+				estado_hospedaje:
+					hospedajeActualizado?.estado || actual.estado_hospedaje,
 			}),
+
 			observaciones,
 		],
 	);

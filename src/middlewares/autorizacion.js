@@ -37,9 +37,9 @@ const autorizar = (codigoPermiso) => {
             `,
 				[req.usuario.usuario_id, codigoPermiso],
 			);
-      console.log("USUARIO AUTENTICADO:", req.usuario);
-      console.log("PERMISO SOLICITADO:", codigoPermiso);
-      console.log("RESULTADO AUTORIZACIÓN:", consulta.rows);
+			console.log("USUARIO AUTENTICADO:", req.usuario);
+			console.log("PERMISO SOLICITADO:", codigoPermiso);
+			console.log("RESULTADO AUTORIZACIÓN:", consulta.rows);
 
 			if (consulta.rowCount === 0) {
 				return res.status(403).json({
